@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from collections.abc import Iterator
 from typing import Any
 
@@ -26,9 +24,12 @@ from .reasoning_tools import (
     UP_KEYCODE,
     assess_guard_risk,
     assess_emergency_hole_escape_threat,
+    drop_escape_sides,
     find_nearest_gold_candidates,
     find_row_ladders,
     get_dig_affordance,
+    retreat_opens_edge_trap,
+    sidestep_leaves_support,
     defensive_dig_available,
     get_ladder_affordance,
     get_movement_affordance,
@@ -36,6 +37,7 @@ from .reasoning_tools import (
     ladder_column_reaches_top,
 )
 from .loop_tools import (
+    CANDIDATE_LANES,
     build_loop_report,
     runner_coordinates,
     candidate_target,
@@ -54,11 +56,6 @@ ACTION_NAMES = {
     DIG_LEFT_KEYCODE: "dig_left",
     DIG_RIGHT_KEYCODE: "dig_right",
 }
-
-CANDIDATE_LANES = json.loads(
-    Path(__file__).with_name("candidate_lanes.json").read_text(encoding="utf-8")
-)
-
 
 def candidate_lane(kind: str | None) -> str:
     return CANDIDATE_LANES.get(kind or "", "other")
@@ -257,6 +254,14 @@ class CandidateBuilder:
             ),
         ):
             audit["disposition"] = "physical_rejection"
+            direction = ACTION_NAMES[key_code]
+            detail = _dict(_dict(movement.get("details")).get(direction))
+            if key_code in (LEFT_KEYCODE, RIGHT_KEYCODE) and movement.get(
+                "canMoveLeft" if key_code == LEFT_KEYCODE else "canMoveRight"
+            ):
+                audit["detail"] = f"{direction} would reach an open hole"
+            else:
+                audit["detail"] = detail.get("reason") or f"{direction} unavailable from the current position"
             return False
         guard_rejection_detail = action_guard_safety_rejection_detail(
             action, self.analysis, candidate_kind=kind, snapshot=self.snapshot
@@ -631,10 +636,18 @@ def analyze_state(snapshot: dict[str, Any], history: list[dict[str, Any]]) -> di
     gold_target = find_gold_target(nearest_gold)
     risk = assess_guard_risk(snapshot)
     movement = get_movement_affordance(snapshot)
+    # The bounded retreat can enter the edge tile one tick short of center.
+    # Defensive digging centers the runner; don't hide that follow-up.
+    last_id = _dict(history[-1]).get("candidateId") if history else None
+    edge_retreat = (
+        (last_id == "retreat_from_guard_left" and runner.get("x") == 0)
+        or (last_id == "retreat_from_guard_right"
+            and runner.get("x") == (terrain_grid_width(snapshot) or 0) - 1)
+    )
     dig = get_dig_affordance(
         snapshot, risk=risk,
         allow_off_center_defensive=(
-            not snapshot.get("godMode") and has_opposing_same_row_guard_pressure(risk)
+            not snapshot.get("godMode") and (edge_retreat or has_opposing_same_row_guard_pressure(risk))
         ),
     )
     analysis = {
@@ -711,6 +724,27 @@ def generate_candidates(
     if _dict(analysis.get("activeDig")).get("active"):
         return builder.finalize()
     add_floor_refill_wait_candidate(add, analysis)
+    # A selected dig authorizes preparation only. Match the exact fresh hole
+    # after dig-animation waits and reassess both guards and landing.
+    last = next((str(_dict(h).get("candidateId") or "") for h in reversed(history)
+                 if not str(_dict(h).get("candidateId") or "").startswith("wait_for_dig_completion_")), "")
+    if last.startswith("dig_to_drop_"):
+        if runner_x is not None and runner_y is not None:
+            for dx, side, key in ((-1, "left", LEFT_KEYCODE), (1, "right", RIGHT_KEYCODE)):
+                target = {"x": runner_x + dx, "y": runner_y + 1}
+                if last == make_candidate_id("dig_to_drop", target, f"dig_{side}"):
+                    analysis["pendingDropKey"] = key
+        for side, cell in drop_escape_sides(snapshot, risk, entering=True).items():
+            hole = _dict(_dict(movement["details"][side]).get("openHole"))
+            if (last == make_candidate_id("dig_to_drop", cell, f"dig_{side}")
+                    and hole.get("distance") == 1 and hole.get("frameIndex") == 0
+                    and not hole.get("occupiedByTrappedGuard")
+                    and (hole.get("x"), hole.get("y")) == (cell["x"], cell["y"])):
+                key = LEFT_KEYCODE if side == "left" else RIGHT_KEYCODE
+                analysis["preparedDropKey"] = key
+                add(kind="escape_through_open_hole", key_code=key, ticks=4,
+                    target={**cell, "tile": "open_hole"}, score=fixed_score("escape_through_open_hole.base"),
+                    reason="enter the prepared escape hole after rechecking the shaft and landing")
     if add_trap_resolution_wait_candidate(add, movement, risk):
         add_opposite_trap_preparation_dig_candidate(add, snapshot, analysis)
         return builder.finalize()
@@ -751,6 +785,14 @@ def generate_candidates(
             target={"x": runner_x, "y": runner_y, "tile": "S" if ladder.get("onExitLadder") else "H"},
             reason=climb_reason,
         )
+        if (gold_complete and risk.get("risk") == "low" and movement.get("canMoveDown")
+                and not loop_report.get("active") and just_entered_ladder(snapshot, history)):
+            add(
+                kind="climb_ladder", key_code=DOWN_KEYCODE, ticks=6,
+                score=fixed_score("climb_ladder.entry_continuation"),
+                target={"x": runner_x, "y": runner_y, "tile": movement.get("currentTile")},
+                reason="continue down the ladder just entered for one short move",
+            )
         # A vertical-cycle filter can suppress the preferred climb direction.
         # Keep one physically valid opposite exit available so filtering does
         # not collapse an otherwise traversable ladder state to emergency_hold.
@@ -790,7 +832,7 @@ def generate_candidates(
         lateral_key = LEFT_KEYCODE if target_x is not None and target_x < runner_x else RIGHT_KEYCODE
         if not any(_dict(c.get("action")).get("keyCode") == lateral_key for c in candidates):
             analysis["ladderProgressDirection"] = None
-    add_descent_candidates(add, analysis, movement, history)
+    add_descent_candidates(add, analysis, movement, history, snapshot.get("tick"))
 
     if god_mode and not gold_complete and not candidates:
         add_god_mode_progress_candidate(add, analysis)
@@ -850,16 +892,30 @@ def generate_candidates(
         and guard.get("relativeX") in {"left", "right"}
     ):
         direction = "left" if guard["relativeX"] == "right" else "right"
-        add(
-            kind="retreat_from_guard",
-            key_code=LEFT_KEYCODE if direction == "left" else RIGHT_KEYCODE,
-            ticks=4,
-            score=fixed_score("retreat_from_guard.side"),
-            reason=f"no ordinary action remains; retreat {direction} from diagonal guard pressure",
-        )
+        if guard["relativeY"] == "below" and sidestep_leaves_support(
+            snapshot, direction, min(4, max_action_ticks)
+        ):
+            add_emergency_hold_candidate(add, risk, reason=(
+                f"retreat {direction} would leave support and fall toward the guard below; recheck"
+            ))
+        else:
+            add(
+                kind="retreat_from_guard",
+                key_code=LEFT_KEYCODE if direction == "left" else RIGHT_KEYCODE,
+                ticks=4,
+                score=fixed_score("retreat_from_guard.side"),
+                reason=f"no ordinary action remains; retreat {direction} from diagonal guard pressure",
+            )
 
     if not candidates:
         add_emergency_hold_candidate(add, risk)
+
+    if not last.startswith("dig_to_drop_"):
+        for side, cell in drop_escape_sides(snapshot, risk).items():
+            dig[side]["canDigToDrop"] = True
+            add(kind="dig_to_drop", key_code=DIG_LEFT_KEYCODE if side == "left" else DIG_RIGHT_KEYCODE,
+                ticks=8, target={**cell, "tile": "#"}, score=fixed_score("dig_to_drop.base"),
+                reason="prepare a drop below converging guards; reassess before entering")
 
     return builder.finalize()
 
@@ -1759,6 +1815,7 @@ def add_descent_candidates(
     analysis: dict[str, Any],
     movement: dict[str, Any],
     history: list[dict[str, Any]],
+    tick: int | None,
 ) -> None:
     if analysis.get("ladderProgressDirection") in {"up", "horizontal"}:
         return
@@ -1772,7 +1829,7 @@ def add_descent_candidates(
     target_does_not_require_descent = (
         runner_y is not None and target_y is not None and target_y <= runner_y
     )
-    just_climbed = just_climbed_from_entry_ladder(history, runner, entry)
+    just_climbed = just_climbed_from_entry_ladder(history, runner, entry, tick)
     if ladder.get("onDownEntry") and just_climbed and ladder.get("recommendedAction") == "down":
         ladder.update(recommendedAction=None, detail="Just climbed through this ladder entry; recheck available routes before descending again.")
     if (
@@ -1874,16 +1931,54 @@ def recent_ladder_ascent(
     return None
 
 
+def just_entered_ladder(snapshot: dict[str, Any], history: list[dict[str, Any]]) -> bool:
+    if not history:
+        return False
+    latest = _dict(history[-1])
+    runner = _dict(snapshot.get("runner"))
+    x, y, xo, yo = runner_coordinates(runner, include_offsets=True)
+    before = _dict(_dict(latest.get("before")).get("runner"))
+    after = _dict(_dict(latest.get("after")).get("runner"))
+    return (
+        None not in (x, y, xo, yo) and snapshot.get("tick") is not None
+        and latest.get("afterTick") == snapshot["tick"]
+        and latest.get("keyCode") == DOWN_KEYCODE
+        and latest.get("candidateId") == make_candidate_id("descend_route", runner, "down")
+        and runner_coordinates(before) == (x, y - 1)
+        and runner_coordinates(after, include_offsets=True) == (x, y, xo, yo)
+    )
+
+
 def just_climbed_from_entry_ladder(
     history: list[dict[str, Any]],
     runner: dict[str, Any],
     entry: dict[str, Any],
+    tick: int | None,
 ) -> bool:
     if not history:
         return False
-    latest = _dict(history[-1])
+    # Preserve the immediate-ascent rule across at most six two-tick rechecks.
+    # Any other action, gap in time, or sub-tile movement ends this memory.
+    pose = runner_coordinates(runner, include_offsets=True)
+    end_tick = tick
+    for latest in reversed(history[-7:]):
+        latest = _dict(latest)
+        if latest.get("candidateId") != "wait_and_recheck":
+            break
+        before, after = (runner_coordinates(_dict(_dict(latest.get(k)).get("runner")),
+                                            include_offsets=True) for k in ("before", "after"))
+        if (end_tick is None or latest.get("afterTick") != end_tick
+                or latest.get("tick") != end_tick - 2 or latest.get("ticks") != 2
+                or latest.get("keyCode") != STOP_KEYCODE or None in pose or before != pose or after != pose):
+            return False
+        end_tick -= 2
+    else:
+        return False
     before_runner = _dict(_dict(latest.get("before")).get("runner"))
     after_runner = _dict(_dict(latest.get("after")).get("runner"))
+    if end_tick != tick and (latest.get("afterTick") != end_tick
+                             or runner_coordinates(after_runner, include_offsets=True) != pose):
+        return False
     before_y = _to_int(before_runner.get("y"))
     after_y = _to_int(after_runner.get("y"))
     entry_y = _to_int(entry.get("ladderY"))
@@ -1956,7 +2051,7 @@ def add_wait_and_recheck_candidate(add) -> None:
     )
 
 
-def add_emergency_hold_candidate(add, risk: dict[str, Any]) -> None:
+def add_emergency_hold_candidate(add, risk: dict[str, Any], *, reason: str | None = None) -> None:
     guard = _dict(risk.get("primaryThreat"))
     relative_y = guard.get("relativeY")
     signature = "_".join(
@@ -1968,7 +2063,7 @@ def add_emergency_hold_candidate(add, risk: dict[str, Any]) -> None:
         key_code=STOP_KEYCODE,
         ticks=2,
         score=fixed_score("emergency_hold.base"),
-        reason=(
+        reason=reason or (
             f"all ordinary actions are filtered while the pressure guard is {relative_y}"
             if relative_y in {"above", "below"}
             else "no physically valid guard-safe action remains; use a bounded emergency hold"
@@ -2246,6 +2341,8 @@ def is_action_physically_valid(
         side = "left" if key_code == DIG_LEFT_KEYCODE else "right"
         if candidate_kind == "defensive_dig":
             return defensive_dig_available(dig, side)
+        if candidate_kind == "dig_to_drop":
+            return bool(_dict(dig.get(side)).get("canDigToDrop"))
         return bool(dig.get("canDigLeft" if side == "left" else "canDigRight"))
     return False
 
@@ -2331,6 +2428,12 @@ def _apply_prospective_horizontal_endpoint_safety(
             projected_movement.get("canMoveUp") or projected_movement.get("canMoveDown")
         )
     edge_ahead = edge_position_ahead and not edge_vertical_escape
+    if (edge_ahead and snapshot is not None and runner_x is not None
+            and candidate_kind == "retreat_from_guard"
+            and (_to_int(guard.get("distance")) or 0) >= 2):
+        inward = "right" if direction == "left" else "left"
+        if not defensive_dig_available(_dict(analysis.get("dig")), inward):
+            edge_ahead = not retreat_opens_edge_trap(snapshot, projected_runner, inward)
     movement = _dict(analysis.get("movement"))
     detail = _dict(_dict(movement.get("details")).get(direction))
     hole = _dict(detail.get("openHole"))
@@ -2540,6 +2643,10 @@ def action_guard_safety_rejection_detail(
 ) -> str | None:
     if analysis.get("godMode"):
         return None
+    if (candidate_kind in {"route_access_follow", "escape_through_open_hole"}
+            and analysis.get("pendingDropKey") == action.get("keyCode")
+            and analysis.get("preparedDropKey") != action.get("keyCode")):
+        return "prepared escape shaft or landing no longer clear for entry"
     risk = _dict(analysis.get("risk"))
     guard = _dict(risk.get("primaryThreat"))
     key_code = action.get("keyCode")
@@ -2564,6 +2671,9 @@ def action_guard_safety_rejection_detail(
             ):
                 return "horizontal movement approaches the center of an adjacent guard climbing out below"
     if guard.get("risk") not in GUARD_PRESSURE_RISKS:
+        return None
+    if (candidate_kind == "escape_through_open_hole" and key_code in {LEFT_KEYCODE, RIGHT_KEYCODE}
+            and analysis.get("preparedDropKey") == key_code and 1 <= action.get("ticks", 0) <= 4):
         return None
     side = guard.get("relativeX")
     action_name = (

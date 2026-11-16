@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from .reasoning_tools import (
@@ -11,29 +13,12 @@ from .reasoning_tools import (
 )
 
 
-KNOWN_CANDIDATE_KINDS = (
-    "collect_same_row_gold",
-    "collect_current_tile_gold",
-    "route_access_follow",
-    "route_access_dig",
-    "retreat_from_guard",
-    "escape_through_open_hole",
-    "evade_edge_ladder",
-    "evade_open_hole",
-    "exit_ladder_route",
-    "defensive_dig",
-    "climb_ladder",
-    "align_ladder",
-    "descend_route",
-    "wait_and_recheck",
-    "wait_for_guard_clearance",
-    "wait_for_floor_refill",
-    "wait_for_dig_completion",
-    "wait_for_trap_resolution",
-    "emergency_hold",
-    "god_mode_progress",
-    "low_risk_horizontal_progress",
+CANDIDATE_LANES = json.loads(
+    Path(__file__).with_name("candidate_lanes.json").read_text(encoding="utf-8")
 )
+
+# More specific kinds must match before any shorter shared prefix.
+KNOWN_CANDIDATE_KINDS = tuple(sorted(CANDIDATE_LANES, key=len, reverse=True))
 
 
 ENVIRONMENT_PROGRESS_KINDS = {

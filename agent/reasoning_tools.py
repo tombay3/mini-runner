@@ -694,6 +694,41 @@ def get_dig_affordance(
     }
 
 
+def sidestep_leaves_support(snapshot: dict[str, Any], direction: str, ticks: int) -> bool:
+    """Certify a step from support into known empty air; unknown cells aren't evidence."""
+    runner = _get_runner(snapshot)
+    x, y = _to_int(runner.get("x")), _to_int(runner.get("y"))
+    offset = _to_int(runner.get("xOffset"))
+    if x is None or y is None or offset is None or _to_int(runner.get("yOffset")) != 0:
+        return False
+    dx = -1 if direction == "left" else 1
+    if dx * offset + 8 * ticks <= 20:  # Burst does not cross the tile boundary.
+        return False
+    active = _get_active_grid(snapshot)
+    terrain = _get_terrain_grid(snapshot)
+    ladders = _active_ladder_tiles(snapshot)
+    supported = (_terrain_at(terrain, x, y) in ladders | {"-"}
+                 or _terrain_at(active, x, y + 1) in ladders | {"#", "@", "0"})
+    return supported and _terrain_at(active, x + dx, y) == _terrain_at(active, x + dx, y + 1) == " "
+
+
+def retreat_opens_edge_trap(snapshot: dict[str, Any], projected_runner: dict[str, Any], side: str) -> bool:
+    """Check the inward dig from a supported edge after the runner vacates its cell."""
+    runner = _get_runner(snapshot)
+    x, y = _to_int(runner.get("x")), _to_int(runner.get("y"))
+    edge = projected_runner["x"]
+    grid = _get_active_grid(snapshot)
+    if x is None or y is None or _terrain_at(grid, edge, y) != " ":
+        return False
+    if (_terrain_at(grid, edge, y + 1) not in {"#", "@"}
+            or _terrain_at(_get_terrain_grid(snapshot), x, y) != " "
+            or _terrain_at(grid, x, y) not in {" ", "&"}):
+        return False
+    grid[y] = grid[y][:x] + " " + grid[y][x + 1:]
+    dig = get_dig_affordance({**snapshot, "grid": grid, "runner": projected_runner})
+    return bool(dig[side]["guardCouldFall"])
+
+
 def defensive_dig_available(dig: dict[str, Any], side: str) -> bool:
     item = dig.get(side) or {}
     return bool(dig.get("canDigLeft" if side == "left" else "canDigRight")) or bool(
@@ -908,6 +943,49 @@ def assess_access_drop_threat(
         "nearestThreat": threats[0] if threats else None,
         "threats": threats[:3],
     }
+
+
+def drop_escape_sides(snapshot: dict[str, Any], risk: dict[str, Any], *,
+                      entering: bool = False) -> dict[str, dict[str, int]]:
+    """Short brick drops only: two approaching flanks, clear shaft and known landing."""
+    runner = _get_runner(snapshot)
+    x, y = _to_int(runner.get("x")), _to_int(runner.get("y"))
+    if (x is None or y is None or runner.get("yOffset") != 0
+            or runner.get("actionName") == "fall" or _is_god_mode(snapshot)):
+        return {}
+    guards = risk.get("guards") or []
+    closing = {g["relativeX"] for g in guards if g["distance"] <= 7 and (
+        g["approachingOnSameRow"] or (g["relativeY"] == "below" and g["motion"] == "up")
+    )}
+    if not {"left", "right"} <= closing or any(
+        g["relativeY"] == "same" and g["distance"] <= (1 if entering else 2) for g in guards
+    ):
+        return {}
+    grid = _get_active_grid(snapshot)
+    terrain = _get_terrain_grid(snapshot)
+    if (_terrain_at(terrain, x, y) not in _active_ladder_tiles(snapshot) | {"-"}
+            and _terrain_at(grid, x, y+1) not in _active_ladder_tiles(snapshot) | {"#", "@"}):
+        return {}
+    result = {}
+    for side, dx in (("left", -1), ("right", 1)):
+        col = x + dx
+        if (_terrain_at(grid, col, y) != " " or (col, y) in _gold_position_set(snapshot)
+                or _terrain_at(grid, col, y+1) != (" " if entering else "#")):
+            continue
+        # Look through at most four rows; reject actors, ropes, ladders,
+        # unknown cells and unbounded falls.
+        for floor in range(y+2, min(y+6, len(grid))):
+            tile = _terrain_at(grid, col, floor)
+            if tile == " ":
+                continue
+            if tile in {"#", "@"} and floor > y+2 and not any(
+                (y < g["y"] <= floor-1 and abs(g["x"]-col) <= 1)
+                or (g["y"] == y and abs(g["x"]-col) <= (2 if entering else 3))
+                for g in guards
+            ):
+                result[side] = {"x": col, "y": y+1}
+            break
+    return result
 
 
 def assess_emergency_hole_escape_threat(

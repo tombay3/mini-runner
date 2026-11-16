@@ -14,7 +14,16 @@ async function runChecks() {
   const {default: fs} = await import('node:fs');
   const {default: os} = await import('node:os');
   const {default: path} = await import('node:path');
-  const {startServer} = await import('./hybrid-reproducer.mjs');
+  const {startServer, parseArgs} = await import('./hybrid-reproducer.mjs');
+  test('one-run budget and scripted choices require fixed-only mode',()=>{
+    const args=['prepare','--output','__data3/test-hybrid','--trace','example','--tick','10','--paid-budget','1'];
+    assert.throws(()=>parseArgs(args));
+    const fixed=[...args,'--fixed-only','yes'];
+    assert.equal(parseArgs(fixed).paidBudget,1);
+    assert.deepEqual(parseArgs([...fixed,'--select','10:dig_to_drop,22:escape']).selections,
+      {'10':'dig_to_drop','22':'escape'});
+    assert.throws(()=>parseArgs([...fixed,'--select','9:escape']));
+  });
 
   for(const godMode of [false,true]) {
   test(`${godMode?'god':'normal'} mode rejects mode or context drift`,()=>{
@@ -86,12 +95,20 @@ for (const result of ["success", "failure"]) {
   let releaseRefresh, enterRefresh;
   const entered = new Promise(resolve => { enterRefresh = resolve; });
   const pending = new Promise(resolve => { releaseRefresh = resolve; });
-  const state = { agentRunning: true, agentRunId: "run", busyAction: "agent" };
+  const identity = { profile: "openai-decisions", provider: "openai", modelId: "gpt-6-luna", api: "decisions" };
+  const state = { agentRunning: true, agentRunId: "run", busyAction: "agent", agentPlanner: identity };
   const record = { id: "run", source: "agent", result };
   let settled = false, saves = 0;
   const deps = {
     normalizeDemo: () => ({}),
-    apiFetch: async () => { saves++; return record; },
+    apiFetch: async (_url, options) => {
+      const solver = JSON.parse(options.body).solver;
+      for (const [key, value] of Object.entries(identity)) assert.equal(solver[key], value);
+      assert.equal(Object.hasOwn(solver, "modelProfile"), false);
+      assert.equal(Object.hasOwn(solver, "model"), false);
+      saves++;
+      return record;
+    },
     recordingApiBase: "/api/recordings",
     formatGameLevel: () => "1:1",
     finishUiAction: s => { s.busyAction = ""; },

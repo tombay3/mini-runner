@@ -4,6 +4,7 @@
   "collect_current_tile_gold": "progress",
   "collect_same_row_gold": "progress",
   "defensive_dig": "safety",
+  "dig_to_drop": "safety",
   "descend_route": "progress",
   "emergency_hold": "safety",
   "escape_through_open_hole": "safety",

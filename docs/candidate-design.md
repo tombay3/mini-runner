@@ -164,7 +164,8 @@ This context does not change scores, safety, generation, or `goldTarget` selecti
 | Low-risk connected ladder with a brick-blocked target side | Use the sole known opening toward an off-column gold target, even if gold is below. Omit descent into the same closed shaft; at a ladder mouth require an admitted lateral candidate toward the target. Unknown terrain, missing/same-column targets, two openings, exit routing, and higher pressure keep their separate rules. |
 | Known target prefers a physically blocked direction | At low risk retain the opposite direction only when explicitly legal. Shaft-opening preferences and exit routing retain priority. |
 | No known target row; low risk | Continue an immediately preceding successful `climb_ladder` or `descend_route` if its after-tick and full runner pose match the snapshot, vertical motion followed the action, and the direction is explicitly legal. Waits, stale history, blocked actions, and safety retreats do not qualify. No persistent direction is added. |
-| Traversable top entry above an active ladder | Expose bounded `descend_route`, including during exit routing. Entry metadata includes `onDownEntry`, `entryDirection`, and `ladderY`; alignment targets the runner row. Omit entry descent for one decision immediately after climbing out of that same ladder, including a multi-row climb through its entry row. Horizontal arrivals remain eligible. |
+| Traversable top entry above an active ladder | Expose bounded `descend_route`, including during exit routing. Omit the immediate reversal after climbing out through that entry. Remember the ascent across at most six consecutive two-tick `wait_and_recheck` actions at the same full runner pose with continuous ticks. Reevaluate other routes and safety each time; horizontal arrivals remain eligible. |
+| Just descended into a ladder after collecting all gold | At low risk outside loop recovery, keep climbing up available and offer six ticks down through the usual safety checks. Only the entry move qualifies; selecting the continuation does not renew it. |
 | Known target at or above the runner | Omit alignment to a downward-only top entry. Below-row or unknown targets retain it. |
 | Recent ascent followed by horizontal departure | At low risk omit alignment back to the departed ladder for one decision, only if the chosen ladder ahead remains available, motion reduced target distance, and gold did not change. Treat upward `climb_ladder` and `exit_ladder_route` alike. Do not re-arm on later horizontal actions or suppress other families. |
 | Unsupported edge sidestep | In normal mode, omit `evade_edge_ladder` into known empty space with known empty space below when an upward safety retreat has already passed physical, guard, and loop checks. Supported, unknown-terrain, god-mode, and otherwise-unavailable upward-retreat cases retain their separate behavior. Record a safety rejection. |
@@ -234,7 +235,8 @@ fixed. A sole progress choice keeps its score.
 
 ## Selection validation
 
-[service.py](../agent/service.py) parses the returned JSON and looks up the exposed ID.
+[llm_client.py](../agent/llm_client.py) extracts the candidate ID from a Chat Completions or Decisions response.
+[planner.py](../agent/planner.py) looks up that ID among the candidates offered for this step.
 A known choice that passes physical and guard checks is retained, even if its score
 is lower. Invalid JSON, absent/unknown IDs, or an invalid/unsafe selected action use
 the first backend-ranked candidate. Validation checks the plan; it does not execute physics.
@@ -266,3 +268,12 @@ likewise used bounded continuations, not a level-completion study.
 Validate simplification against a frozen source baseline. Accept simpler code when
 differences are understood and relevant validation shows no demonstrated regression;
 gameplay improvement is not required. Keep sample sizes and uncovered cases explicit.
+
+### Single-candidate decisions
+
+When only one validated candidate remains, the backend selects it directly for every
+profile. Trace `requestedId` is null, `selectedId` identifies the offered candidate,
+and fallback is null. The response planner mode is `backend-forced`. SQLite records
+one attempted decision and zero model calls. Pools
+with two or more candidates continue through the configured model. This also avoids
+the Decisions Choice endpoint’s minimum of two options.
